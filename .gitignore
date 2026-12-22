@@ -1,0 +1,8 @@
+target/
+.env
+*.db*
+.idea/
+.vscode/
+*.iml
+*.log
+*.bundle

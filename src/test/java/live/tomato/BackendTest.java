@@ -1,0 +1,349 @@
+package live.tomato;
+
+import static java.nio.charset.StandardCharsets.UTF_8;
+import static org.junit.jupiter.api.Assertions.*;
+
+import com.fasterxml.jackson.databind.*;
+import java.net.*;
+import java.net.http.*;
+import java.time.*;
+import java.util.*;
+import java.util.concurrent.*;
+import java.util.stream.*;
+import javax.crypto.Mac;
+import javax.crypto.spec.SecretKeySpec;
+import org.junit.jupiter.api.*;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.boot.test.web.server.LocalServerPort;
+
+@SpringBootTest(
+    webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT,
+    properties = {
+      "tomato.eval=true",
+      "tomato.jwt=${random.uuid}",
+      "tomato.webhook=test-only",
+      "spring.datasource.url=jdbc:sqlite::memory:?foreign_keys=on&transaction_mode=IMMEDIATE"
+    })
+class BackendTest {
+  @LocalServerPort int port;
+  @Autowired ObjectMapper json;
+  @Autowired Store db;
+
+  @org.springframework.beans.factory.annotation.Value("${tomato.webhook}")
+  String secret;
+
+  final HttpClient client = HttpClient.newBuilder().version(HttpClient.Version.HTTP_1_1).build();
+  JsonNode customer, shop, rider, other;
+
+  @BeforeEach
+  void setup() throws Exception {
+    for (String table : List.of("jobs", "offers", "payments", "orders", "geo", "actors"))
+      db.update("DELETE FROM " + table);
+    var a = seed(2, 1);
+    customer = a.at("/customers/0");
+    shop = a.at("/restaurants/0");
+    rider = a.at("/riders/0");
+    other = a.at("/riders/1");
+    send(other, "riders/" + id(other) + "/location", Map.of("lat", 18.02, "lng", 73), 200);
+  }
+
+  JsonNode seed(int riders, int capacity) throws Exception {
+    return send(
+        null,
+        "eval/actors",
+        Map.of(
+            "riders",
+            riders,
+            "restaurants",
+            1,
+            "customers",
+            2,
+            "near",
+            Map.of("lat", 18, "lng", 73),
+            "rider_capacity",
+            capacity),
+        200);
+  }
+
+  static String id(JsonNode actor) {
+    return actor.path("id").asText();
+  }
+
+  HttpRequest.Builder request(JsonNode actor, String path) {
+    var b =
+        HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + port + "/api/" + path))
+            .timeout(Duration.ofSeconds(20));
+    if (actor != null) b.header("Authorization", "Bearer " + actor.path("token").asText());
+    return b;
+  }
+
+  JsonNode send(JsonNode actor, String path, Object body, int code, String... headers)
+      throws Exception {
+    var req = request(actor, path).header("Content-Type", "application/json");
+    if (headers.length > 0) req.headers(headers);
+    if (body != null)
+      req.POST(
+          HttpRequest.BodyPublishers.ofByteArray(
+              body instanceof byte[] raw ? raw : json.writeValueAsBytes(body)));
+    var response = client.send(req.build(), HttpResponse.BodyHandlers.ofString());
+    assertEquals(code, response.statusCode(), path + " " + response.body());
+    return json.readTree(response.body());
+  }
+
+  String place(String key) throws Exception {
+    return id(
+        send(
+            customer,
+            "orders",
+            Map.of(
+                "restaurant_id",
+                id(shop),
+                "total",
+                100,
+                "delivery_location",
+                Map.of("lat", 18.01, "lng", 73)),
+            201,
+            "Idempotency-Key",
+            key));
+  }
+
+  void pay(String oid, String event, int code) throws Exception {
+    byte[] raw =
+        json.writeValueAsBytes(
+            Map.of(
+                "id",
+                event,
+                "type",
+                "payment.succeeded",
+                "data",
+                Map.of("order_id", oid, "amount", 100)));
+    String t = Long.toString(Instant.now().getEpochSecond());
+    var mac = Mac.getInstance("HmacSHA256");
+    mac.init(new SecretKeySpec(secret.getBytes(UTF_8), "HmacSHA256"));
+    mac.update((t + ".").getBytes(UTF_8));
+    String sig = "t=" + t + ",v1=" + HexFormat.of().formatHex(mac.doFinal(raw));
+    send(null, "payments/webhook", raw, code, "X-Signature", sig);
+  }
+
+  void status(JsonNode actor, String oid, String state, int code) throws Exception {
+    send(actor, "orders/" + oid + "/status", Map.of("status", state), code);
+  }
+
+  String ready(String key) throws Exception {
+    String oid = place(key);
+    pay(oid, key, 200);
+    status(shop, oid, "ACCEPTED", 200);
+    status(shop, oid, "READY", 200);
+    return oid;
+  }
+
+  String offer(JsonNode r) throws Exception {
+    String path = "riders/" + id(r) + "/offers";
+    for (int i = 0; i < 60; i++) {
+      var offers = send(r, path, null, 200).get("offers");
+      if (!offers.isEmpty()) return path + "/" + offers.get(0).get("offer_id").asText() + "/accept";
+      Thread.sleep(50);
+    }
+    throw new AssertionError("No offer");
+  }
+
+  @Test
+  void supportIntents() {
+    assertEquals(Intent.DELAY, Intent.classify("Why is it late?"));
+    assertEquals(Intent.STATUS, Intent.classify("Where is my order?"));
+  }
+
+  @Test
+  void offlineAndCancellation() throws Exception {
+    String oid = ready("cancel");
+    String first = offer(rider);
+    status(shop, oid, "CANCELLED", 200);
+    send(rider, first, Map.of(), 409);
+    assertEquals(0, db.count("SELECT count(*) FROM jobs"));
+    db.update("UPDATE actors SET seen=? WHERE id=?", Store.now() - 61000, id(rider));
+    String second = ready("offline");
+    assertEquals(second, id(send(other, offer(other), Map.of(), 200)));
+  }
+
+  @Test
+  void paymentAndIdempotency() throws Exception {
+    String oid = place("a");
+    assertEquals(oid, place("a"));
+    status(shop, oid, "ACCEPTED", 409);
+    send(null, "payments/webhook", Map.of(), 401, "X-Signature", "forged");
+    pay(oid, "first", 200);
+    pay(oid, "first", 409);
+    pay(place("b"), "first", 409);
+    status(shop, oid, "READY", 409);
+    status(customer, oid, "ACCEPTED", 403);
+    status(shop, oid, "ACCEPTED", 200);
+    status(customer, oid, "CANCELLED", 200);
+    status(shop, oid, "READY", 409);
+  }
+
+  @Test
+  void parallelAccepts() throws Exception {
+    for (int i = 0; i < 4; i++) ready("k" + i);
+    String a = offer(rider), b = offer(other);
+    try (var pool = Executors.newVirtualThreadPerTaskExecutor()) {
+      List<Future<Integer>> responses = new ArrayList<>();
+      for (int i = 0; i < 20; i++) {
+        var req =
+            request(i % 2 == 0 ? rider : other, i % 2 == 0 ? a : b)
+                .POST(HttpRequest.BodyPublishers.noBody())
+                .build();
+        responses.add(
+            pool.submit(
+                () -> client.send(req, HttpResponse.BodyHandlers.discarding()).statusCode()));
+      }
+      int wins = 0;
+      for (var f : responses) {
+        int status = f.get();
+        if (status == 200) wins++;
+        else assertEquals(409, status);
+      }
+      assertEquals(2, wins);
+    }
+    assertEquals(
+        2, db.count("SELECT count(DISTINCT rider_id) FROM orders WHERE rider_id IS NOT NULL"));
+    assertEquals(2, db.count("SELECT count(*) FROM jobs"));
+  }
+
+  @Test
+  void expiry() throws Exception {
+    String oid = ready("expiry");
+    String first = offer(rider);
+    db.update("UPDATE offers SET expires=0");
+    send(rider, first, Map.of(), 409);
+    db.update("UPDATE jobs SET due=0");
+    assertEquals(oid, id(send(other, offer(other), Map.of(), 200)));
+  }
+
+  @Test
+  @Timeout(30)
+  void tracking() throws Exception {
+    String oid = ready("sse");
+    var q = Map.of("order_id", oid, "question", "why is it late?");
+    send(other, "support/ask", q, 403);
+    assertEquals(
+        "AWAITING_RIDER", send(customer, "support/ask", q, 200).get("delay_reason").asText());
+    var res =
+        client.send(
+            request(customer, "orders/" + oid + "/track").GET().build(),
+            HttpResponse.BodyHandlers.ofLines());
+    assertEquals(200, res.statusCode());
+    try (var lines = res.body()) {
+      var data = lines.filter(s -> s.startsWith("data:")).map(s -> s.substring(5)).iterator();
+      assertEquals("READY", json.readTree(data.next()).get("status").asText());
+      send(rider, offer(rider), Map.of(), 200);
+      assertEquals(id(rider), json.readTree(data.next()).get("rider_id").asText());
+      status(rider, oid, "PICKED_UP", 200);
+      int eta = json.readTree(data.next()).get("eta_seconds").asInt();
+      send(rider, "riders/" + id(rider) + "/location", Map.of("lat", 18.009, "lng", 73), 200);
+      assertTrue(json.readTree(data.next()).get("eta_seconds").asInt() < eta);
+      status(rider, oid, "DELIVERED", 200);
+      assertEquals("DELIVERED", json.readTree(data.next()).get("status").asText());
+    }
+  }
+
+  @Test
+  void openApi() throws Exception {
+    var req =
+        HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + port + "/openapi.json"))
+            .GET()
+            .build();
+    var spec = json.readTree(client.send(req, HttpResponse.BodyHandlers.ofString()).body());
+    assertTrue(spec.at("/components/schemas/Create/properties").has("restaurant_id"));
+    assertTrue(spec.at("/components/schemas/Seed/properties").has("rider_capacity"));
+  }
+
+  @Test
+  @Timeout(125)
+  @org.junit.jupiter.api.condition.EnabledIfSystemProperty(
+      named = "orders",
+      matches = "[1-9][0-9]*")
+  void simulate() throws Exception {
+    int count = Integer.getInteger("orders", 200);
+    long start = System.nanoTime();
+    db.update("UPDATE actors SET seen=0");
+    var riders = seed(100, 2).get("riders");
+    var winners = ConcurrentHashMap.<String>newKeySet();
+    var delivered = ConcurrentHashMap.<String>newKeySet();
+    var finish = new java.util.concurrent.atomic.AtomicBoolean();
+    try (var pool = Executors.newVirtualThreadPerTaskExecutor()) {
+      var workers = new ArrayList<Future<?>>();
+      for (var r : riders) {
+        int index = workers.size();
+        workers.add(
+            pool.submit(
+                () -> {
+                  String path = "riders/" + id(r);
+                  long last = 0;
+                  while (!finish.get() && delivered.size() < count) {
+                    long now = System.currentTimeMillis();
+                    if (now - last >= 5000) {
+                      send(
+                          r,
+                          path + "/location",
+                          Map.of(
+                              "lat",
+                              18 + index / 10000.0,
+                              "lng",
+                              73 + (System.nanoTime() - start) / 1e13),
+                          200);
+                      last = now;
+                    }
+                    var batch = new ArrayList<String>();
+                    for (var offer : send(r, path + "/offers", null, 200).get("offers")) {
+                      String uri = path + "/offers/" + offer.get("offer_id").asText() + "/accept";
+                      var win = send(r, uri, Map.of(), 200);
+                      assertEquals(id(r), win.get("rider_id").asText());
+                      assertTrue(winners.add(id(win)), "Duplicate assignment");
+                      batch.add(id(win));
+                    }
+                    assertTrue(batch.size() <= 2);
+                    for (var oid : batch) status(r, oid, "PICKED_UP", 200);
+                    if (!batch.isEmpty()) Thread.sleep(1000);
+                    for (var oid : batch) {
+                      status(r, oid, "DELIVERED", 200);
+                      delivered.add(oid);
+                    }
+                    Thread.sleep(500);
+                  }
+                  return null;
+                }));
+      }
+      try {
+        var jobs = new ArrayList<Future<String>>();
+        var slots = new Semaphore(20);
+        for (int i = 0; i < count; i++) {
+          String key = "order-" + i;
+          jobs.add(
+              pool.submit(
+                  () -> {
+                    slots.acquire();
+                    try {
+                      return ready(key);
+                    } finally {
+                      slots.release();
+                    }
+                  }));
+        }
+        for (var job : jobs) job.get();
+        while (delivered.size() < count && System.nanoTime() - start < 120_000_000_000L) {
+          for (var worker : workers) if (worker.isDone()) worker.get();
+          Thread.sleep(100);
+        }
+      } finally {
+        finish.set(true);
+      }
+      for (var worker : workers) worker.get();
+      assertEquals(count, delivered.size());
+      assertEquals(count, winners.size());
+      System.out.printf(
+          "Delivered %d orders with 100 riders in %.2f seconds%n",
+          count, (System.nanoTime() - start) / 1e9);
+    }
+  }
+}
