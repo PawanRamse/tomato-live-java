@@ -2,7 +2,11 @@
 
 How do you keep a rider's last slot from being promised twice? Tomato Live models a checkout, payment, restaurant, timed rider offers and customer tracking. It uses Java 21, Spring Boot Web, Bean Validation, Spring JDBC, SQLite R*Tree, JWT, SSE and JUnit 5. All application code and load tests are Java. See [design](ARCHITECTURE.md) and [five days of practice](FIVE_DAYS.md).
 
-## Run on Windows
+## IntelliJ quick start
+
+Follow [START-HERE.txt](START-HERE.txt). The LocalTomato launcher runs on 127.0.0.1 with temporary secrets and evaluation enabled. Use the normal entry point for deployment.
+
+## Run on Windows with standalone Maven
 
 Install JDK 21 and Maven 3.9. Open the project folder containing pom.xml in IntelliJ IDEA or VS Code. Run these commands in PowerShell.
 

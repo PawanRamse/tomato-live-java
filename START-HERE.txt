@@ -1,0 +1,15 @@
+TOMATO LIVE  |  IntelliJ quick start
+
+1. Extract the entire ZIP into a new folder.
+2. Open pom.xml as a project in IntelliJ IDEA.
+3. Choose JDK 21 and wait for Maven to finish downloading dependencies.
+4. Under src/test/java/live/tomato, open LocalTomato.java.
+5. Run the main method using the green triangle. Leave the app running.
+6. Open http://127.0.0.1:8080/docs in your browser.
+
+No Git, separate Maven installation or manual secrets are needed for this launch.
+Local mode enables test actors and uses temporary signing keys. Create new test
+actors after a restart. Keep this profile off on public deployments.
+To change the port, set PORT in the run configuration.
+
+For regular production configuration see README.md.

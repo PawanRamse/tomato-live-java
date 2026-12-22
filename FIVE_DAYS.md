@@ -4,18 +4,17 @@ The Java baseline has its own Git history. Do not combine the two database files
 
 ## Day 1 • Restore the Java repository and run the app
 
-Install Git, GitHub CLI, JDK 21 and Maven. Extract the ZIP. In PowerShell, from the directory containing the bundle, run these commands.
+Start with START-HERE.txt. Git is optional for using IntelliJ. To recover the included history in a fresh extracted directory with no existing .git folder, run these commands beside pom.xml before making changes.
 
 ```powershell
-git clone tomato-live-java.bundle tomato-live-java
-cd tomato-live-java
-git remote remove origin
+git init -b main
+git fetch ./history.bundle main
+git reset --mixed FETCH_HEAD
+git status --short
 git log -1 --oneline
-mvn test
-.\run.ps1
 ```
 
-Removing origin here removes the local bundle path from this fresh clone. The source directory in the ZIP is a reading copy. Work in the clone. Open http://localhost:8080/docs. In another PowerShell window in the clone, check git config user.name and git config user.email. Set your identity for future commits. After the brief unlocks run the following.
+The mixed reset retains working files. Check that the restored project is clean before publishing. Install GitHub CLI and configure your own Git name and email for future commits. After the brief unlocks run the following.
 
 ```powershell
 .\publish.ps1
