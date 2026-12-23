@@ -109,21 +109,69 @@ class BackendTest {
   }
 
   void pay(String oid, String event, int code) throws Exception {
-    byte[] raw =
-        json.writeValueAsBytes(
-            Map.of(
-                "id",
-                event,
-                "type",
-                "payment.succeeded",
-                "data",
-                Map.of("order_id", oid, "amount", 100)));
-    String t = Long.toString(Instant.now().getEpochSecond());
+    byte[] raw = paymentBody(oid, event, 100);
+    send(null, "payments/webhook", raw, code, "X-Signature", sign(raw, Instant.now()));
+  }
+
+  private byte[] paymentBody(String oid, String event, long amount) throws Exception {
+    return json.writeValueAsBytes(
+        Map.of(
+            "id", event,
+            "type", "payment.succeeded",
+            "data", Map.of("order_id", oid, "amount", amount)));
+  }
+
+  private String sign(byte[] raw, Instant time) throws Exception {
+    String t = Long.toString(time.getEpochSecond());
     var mac = Mac.getInstance("HmacSHA256");
     mac.init(new SecretKeySpec(secret.getBytes(UTF_8), "HmacSHA256"));
     mac.update((t + ".").getBytes(UTF_8));
-    String sig = "t=" + t + ",v1=" + HexFormat.of().formatHex(mac.doFinal(raw));
-    send(null, "payments/webhook", raw, code, "X-Signature", sig);
+    return "t=" + t + ",v1=" + HexFormat.of().formatHex(mac.doFinal(raw));
+  }
+
+  private void assertPayment(String oid, int paid, String state) throws Exception {
+    JsonNode order = send(customer, "orders/" + oid, null, 200);
+    assertEquals(paid, order.required("paid").asInt());
+    assertEquals(state, order.required("status").asText());
+    assertEquals(paid, db.count("SELECT count(*) FROM payments WHERE order_id=?", oid));
+  }
+
+  @Test
+  void signedBodyMustMatchExactly() throws Exception {
+    String oid = place("day2-body");
+    byte[] raw = paymentBody(oid, "evt-body", 100);
+    String signature = sign(raw, Instant.now());
+
+    // Trailing whitespace keeps the JSON equivalent but changes the signed bytes.
+    byte[] changed = Arrays.copyOf(raw, raw.length + 1);
+    changed[raw.length] = ' ';
+    assertEquals(json.readTree(raw), json.readTree(changed));
+    send(null, "payments/webhook", changed, 401, "X-Signature", signature);
+    assertPayment(oid, 0, "PLACED");
+    status(shop, oid, "ACCEPTED", 409);
+
+    send(null, "payments/webhook", raw, 200, "X-Signature", signature);
+    assertPayment(oid, 1, "PLACED");
+    send(null, "payments/webhook", raw, 409, "X-Signature", signature);
+    assertPayment(oid, 1, "PLACED");
+    status(shop, oid, "ACCEPTED", 200);
+    assertPayment(oid, 1, "ACCEPTED");
+  }
+
+  @Test
+  void staleOrWrongAmountDoesNotConsumeEvent() throws Exception {
+    String oid = place("day2-amount");
+    byte[] raw = paymentBody(oid, "evt-retry", 100);
+    String stale = sign(raw, Instant.now().minusSeconds(360));
+    send(null, "payments/webhook", raw, 401, "X-Signature", stale);
+    assertPayment(oid, 0, "PLACED");
+
+    byte[] wrong = paymentBody(oid, "evt-retry", 99);
+    send(null, "payments/webhook", wrong, 409, "X-Signature", sign(wrong, Instant.now()));
+    assertPayment(oid, 0, "PLACED");
+
+    pay(oid, "evt-retry", 200);
+    assertPayment(oid, 1, "PLACED");
   }
 
   void status(JsonNode actor, String oid, String state, int code) throws Exception {
