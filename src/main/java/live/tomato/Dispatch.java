@@ -37,6 +37,17 @@ class Dispatch {
         "UPDATE offers SET state='expired' WHERE order_id=? AND state='open' AND expires<=?",
         oid,
         t);
+    // A retried job may have been queued again after completion or before expiry.
+    var order = db.one("SELECT status,rider_id FROM orders WHERE id=?", oid);
+    if (!"READY".equals(order.get("status")) || order.get("rider_id") != null) {
+      db.update("DELETE FROM jobs WHERE order_id=?", oid);
+      return true;
+    }
+    var pending = db.rows("SELECT expires FROM offers WHERE order_id=? AND state='open'", oid);
+    if (!pending.isEmpty()) {
+      db.update("UPDATE jobs SET due=? WHERE order_id=?", pending.getFirst().get("expires"), oid);
+      return true;
+    }
     var shop =
         db.one("SELECT a.* FROM actors a JOIN orders o ON o.restaurant_id=a.id WHERE o.id=?", oid);
     var rider = nearest(shop, oid, t);

@@ -112,10 +112,18 @@ class Riders {
   @PostMapping("/riders/{id}/offers/{offerId}/accept")
   public Object accept(@PathVariable String id, @PathVariable String offerId) {
     auth.current().rider(id);
-    var offer = db.one("SELECT * FROM offers WHERE id=? AND rider_id=?", offerId, id);
+    var offer = db.one("SELECT order_id FROM offers WHERE id=? AND rider_id=?", offerId, id);
     String oid = (String) offer.get("order_id");
     long t = now();
-    check("open".equals(offer.get("state")) && number(offer, "expires") > t, 409, "Offer closed");
+    // Claim only a live reservation. Any failure below rolls back this claim too.
+    int claimed =
+        db.update(
+            """
+            UPDATE offers SET state='won'
+            WHERE id=? AND rider_id=? AND order_id=? AND state='open' AND expires>?
+            """,
+            offerId, id, oid, t);
+    check(claimed == 1, 409, "Offer closed");
     int changed =
         db.update(
             """
@@ -129,7 +137,6 @@ class Riders {
             id,
             t - 60000);
     check(changed == 1, 409, "Unavailable order or rider");
-    db.update("UPDATE offers SET state='won' WHERE id=?", offerId);
     db.update("DELETE FROM jobs WHERE order_id=?", oid);
     tracking.changed(oid);
     return tracking.snapshot(oid);

@@ -231,6 +231,86 @@ class BackendTest {
   }
 
   @Test
+  @Timeout(20)
+  void twoReadyOrdersCompeteForOneSlot() throws Exception {
+    // Only one capacity-one rider is in the five-kilometre search radius.
+    String otherLocation = "riders/" + id(other) + "/location";
+    send(other, otherLocation, Map.of("lat", 18.10, "lng", 73), 200);
+    var orders = List.of(place("slot-a"), place("slot-b"));
+    for (String oid : orders) {
+      pay(oid, oid, 200);
+      status(shop, oid, "ACCEPTED", 200);
+    }
+
+    var gate = new CyclicBarrier(2);
+    try (var pool = Executors.newVirtualThreadPerTaskExecutor()) {
+      var tasks = new ArrayList<Future<Void>>();
+      for (String oid : orders) {
+        tasks.add(pool.submit(() -> {
+          gate.await(5, TimeUnit.SECONDS);
+          status(shop, oid, "READY", 200);
+          return null;
+        }));
+      }
+      for (var task : tasks) task.get(10, TimeUnit.SECONDS);
+    }
+
+    // Wait until both jobs have been examined, including the one with no free slot.
+    awaitCount(2, "SELECT count(*) FROM jobs WHERE due>?", Store.now());
+    String first = offer(rider);
+    assertEquals(1, db.count("SELECT count(*) FROM offers WHERE state='open'"));
+    String winner = id(send(rider, first, Map.of(), 200));
+    String waiting = orders.get(0).equals(winner) ? orders.get(1) : orders.get(0);
+    assertTrue(orders.contains(winner));
+    assertEquals(1, db.count("SELECT count(*) FROM jobs WHERE order_id=?", waiting));
+    assertNull(db.order(waiting).get("rider_id"));
+
+    // Once the other rider moves within range, the waiting job can be dispatched.
+    send(other, otherLocation, Map.of("lat", 18.01, "lng", 73), 200);
+    assertEquals(waiting, id(send(other, offer(other), Map.of(), 200)));
+    assertEquals(2, db.count("SELECT count(DISTINCT rider_id) FROM orders"));
+    assertEquals(0, db.count("SELECT count(*) FROM jobs"));
+  }
+
+  @Test
+  void failedAssignmentRollsBackOfferClaim() throws Exception {
+    String oid = ready("rollback");
+    String path = offer(rider);
+    db.update("UPDATE actors SET seen=? WHERE id=?", Store.now() - 61000, id(rider));
+    send(rider, path, Map.of(), 409);
+    assertNull(db.order(oid).get("rider_id"));
+    assertEquals(1, db.count("SELECT count(*) FROM offers WHERE order_id=? AND state='open'", oid));
+    assertEquals(1, db.count("SELECT count(*) FROM jobs WHERE order_id=?", oid));
+
+    send(rider, "riders/" + id(rider) + "/location", Map.of("lat", 18, "lng", 73), 200);
+    assertEquals(oid, id(send(rider, path, Map.of(), 200)));
+    send(rider, path, Map.of(), 409);
+  }
+
+  @Test
+  void workerHandlesEarlyAndRepeatedJobs() throws Exception {
+    String oid = ready("retry");
+    String path = offer(rider);
+    db.update("UPDATE jobs SET due=0 WHERE order_id=?", oid);
+    awaitCount(1, "SELECT count(*) FROM jobs j JOIN offers o ON o.order_id=j.order_id "
+        + "WHERE j.order_id=? AND j.due=o.expires AND o.state='open'", oid);
+    assertEquals(oid, id(send(rider, path, Map.of(), 200)));
+    db.update("INSERT INTO jobs(order_id,due) VALUES(?,0)", oid);
+    awaitCount(0, "SELECT count(*) FROM jobs WHERE order_id=?", oid);
+    assertEquals(1, db.count("SELECT count(*) FROM offers WHERE order_id=?", oid));
+    assertEquals(id(rider), db.order(oid).get("rider_id"));
+  }
+
+  private void awaitCount(long expected, String query, Object... args) throws Exception {
+    long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+    while (System.nanoTime() < deadline) {
+      if (db.count(query, args) == expected) return;
+      Thread.sleep(25);
+    }
+    assertEquals(expected, db.count(query, args), query);
+  }
+
+  @Test
   void parallelAccepts() throws Exception {
     for (int i = 0; i < 4; i++) ready("k" + i);
     String a = offer(rider), b = offer(other);
