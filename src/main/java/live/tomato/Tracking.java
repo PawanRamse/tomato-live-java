@@ -11,6 +11,8 @@ import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 
 @Service
 class Tracking {
+  private static final long FRESH_MS = 60_000;
+  private static final long REFRESH_MS = 10_000;
   private final Store db;
   private final ConcurrentMap<String, Set<BlockingQueue<Map<String, Object>>>> listeners =
       new ConcurrentHashMap<>();
@@ -24,10 +26,14 @@ class Tracking {
     o.remove("payload");
     o.remove("idem");
     o.put("location", null);
+    o.put("tracking_state", "INACTIVE");
     o.put("eta_seconds", null);
     if (o.get("rider_id") != null && Set.of("READY", "PICKED_UP").contains(o.get("status"))) {
       var rider = db.one("SELECT lat,lng,seen FROM actors WHERE id=?", o.get("rider_id"));
-      boolean online = number(rider, "seen") > now() - 60000;
+      long age = Math.max(0, now() - ((Number) rider.get("seen")).longValue());
+      boolean online = age < FRESH_MS;
+      rider.put("age_seconds", age / 1000);
+      o.put("tracking_state", online ? "LIVE" : "STALE");
       rider.put("online", online);
       o.put("location", rider);
       if (online) {
@@ -40,6 +46,16 @@ class Tracking {
       }
     }
     return o;
+  }
+
+  // Wake at the freshness deadline even when the rider sends no more pings.
+  static long nextRefreshMs(Map<String, Object> data, long currentTime) {
+    if ("LIVE".equals(data.get("tracking_state"))
+        && data.get("location") instanceof Map<?, ?> location) {
+      long expiresAt = ((Number) location.get("seen")).longValue() + FRESH_MS;
+      return Math.clamp(expiresAt - currentTime, 0L, REFRESH_MS);
+    }
+    return REFRESH_MS;
   }
 
   void changed(String oid) {
@@ -77,9 +93,11 @@ class Tracking {
                   try {
                     var data = snapshot(oid);
                     while (now() < user.expires() * 1000) {
+                      // A slow reader may have a previously live snapshot in its queue.
+                      if (nextRefreshMs(data, now()) == 0) data = snapshot(oid);
                       emitter.send(data);
                       if (Set.of("DELIVERED", "CANCELLED").contains(data.get("status"))) break;
-                      data = queue.poll(10, TimeUnit.SECONDS);
+                      data = queue.poll(nextRefreshMs(data, now()), TimeUnit.MILLISECONDS);
                       if (data == null) data = snapshot(oid);
                     }
                     emitter.complete();

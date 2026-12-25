@@ -376,6 +376,82 @@ class BackendTest {
   }
 
   @Test
+  void refreshTracksTheExactOfflineBoundary() {
+    Map<String, Object> data = Map.of("tracking_state", "LIVE", "location", Map.of("seen", 1000L));
+    assertEquals(10_000, Tracking.nextRefreshMs(data, 1000));
+    assertEquals(1, Tracking.nextRefreshMs(data, 60_999));
+    assertEquals(0, Tracking.nextRefreshMs(data, 61_000));
+    assertEquals(10_000, Tracking.nextRefreshMs(Map.of("tracking_state", "STALE"), 61_000));
+  }
+
+  @Test
+  @Timeout(25)
+  void silentRiderAndRecoveryOnOneStream() throws Exception {
+    String oid = ready("live-recovery");
+    send(rider, offer(rider), Map.of(), 200);
+    status(rider, oid, "PICKED_UP", 200);
+    String path = "orders/" + oid;
+    var question = Map.of("order_id", oid, "question", "Why is it late?");
+
+    // Start 57 seconds into a silence. No sleep or fake event triggers the transition.
+    db.update("UPDATE actors SET seen=? WHERE id=?", Store.now() - 57_000, id(rider));
+    var response = client.send(request(customer, path + "/track").GET().build(),
+        HttpResponse.BodyHandlers.ofLines());
+    assertEquals(200, response.statusCode());
+    try (var lines = response.body()) {
+      assertEquals("no-store", response.headers().firstValue("Cache-Control").orElse(""));
+      assertEquals("no", response.headers().firstValue("X-Accel-Buffering").orElse(""));
+      var frames = lines.filter(s -> s.startsWith("data:")).map(s -> s.substring(5)).iterator();
+      var live = json.readTree(frames.next());
+      assertEquals("LIVE", live.required("tracking_state").asText());
+      assertTrue(live.required("eta_seconds").isNumber());
+
+      var stale = json.readTree(frames.next());
+      assertEquals("STALE", stale.required("tracking_state").asText());
+      assertFalse(stale.at("/location/online").asBoolean(true));
+      assertTrue(stale.at("/location/age_seconds").asLong() >= 60);
+      assertTrue(stale.required("eta_seconds").isNull());
+      assertEquals("PICKED_UP", stale.required("status").asText());
+      assertEquals(id(rider), stale.required("rider_id").asText());
+      var support = send(customer, "support/ask", question, 200);
+      assertEquals("STALE_LOCATION", support.required("delay_reason").asText());
+      assertEquals("STALE", support.required("tracking_state").asText());
+      assertTrue(support.required("eta_seconds").isNull());
+      assertTrue(support.required("answer").asText().contains("unconfirmed"));
+      assertFalse(support.required("answer").asText().contains("Last rider position"));
+
+      send(rider, "riders/" + id(rider) + "/location", Map.of("lat", 18.009, "lng", 73), 200);
+      var recovered = json.readTree(frames.next());
+      assertEquals("LIVE", recovered.required("tracking_state").asText());
+      assertTrue(recovered.required("eta_seconds").isNumber());
+      assertTrue(recovered.get("eta_seconds").asInt() < live.get("eta_seconds").asInt());
+      var current = send(customer, path, null, 200);
+      var answer = send(customer, "support/ask", question, 200);
+      assertEquals("UNKNOWN", answer.required("delay_reason").asText());
+      assertEquals(recovered.get("eta_seconds"), current.get("eta_seconds"));
+      assertEquals(current.get("eta_seconds"), answer.get("eta_seconds"));
+
+      status(rider, oid, "DELIVERED", 200);
+      var end = json.readTree(frames.next());
+      assertEquals("INACTIVE", end.required("tracking_state").asText());
+      assertTrue(end.required("location").isNull());
+      assertTrue(end.required("eta_seconds").isNull());
+      assertFalse(frames.hasNext());
+    }
+  }
+
+  @Test
+  void anotherCustomerCannotReadLiveOrder() throws Exception {
+    String oid = ready("private-stream");
+    send(rider, offer(rider), Map.of(), 200);
+    var stranger = seed(0, 1).at("/customers/0");
+    send(stranger, "orders/" + oid, null, 403);
+    send(stranger, "orders/" + oid + "/track", null, 403);
+    send(stranger, "support/ask",
+        Map.of("order_id", oid, "question", "Where is my order?"), 403);
+  }
+
+  @Test
   void openApi() throws Exception {
     var req =
         HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + port + "/openapi.json"))

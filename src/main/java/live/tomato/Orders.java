@@ -212,8 +212,13 @@ VALUES(?,?,?,?,?,?,'PLACED',?,?,?,?)
   }
 
   @GetMapping(value = "/api/orders/{id}/track", produces = MediaType.TEXT_EVENT_STREAM_VALUE)
-  public SseEmitter track(@PathVariable String id) {
-    return tracking.subscribe(id, auth.current());
+  public ResponseEntity<SseEmitter> track(@PathVariable String id) {
+    var stream = tracking.subscribe(id, auth.current());
+    return ResponseEntity.ok()
+        .cacheControl(CacheControl.noStore())
+        .header("X-Accel-Buffering", "no")
+        .contentType(MediaType.TEXT_EVENT_STREAM)
+        .body(stream);
   }
 
   @PostMapping("/api/support/ask")
