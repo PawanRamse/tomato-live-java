@@ -1,5 +1,9 @@
 # Tomato Live • Java dispatch backend
 
+[Live API](https://tomato-live-java.onrender.com/) · [Swagger UI](https://tomato-live-java.onrender.com/docs) · [Health](https://tomato-live-java.onrender.com/health)
+
+This is an evaluation deployment. Use only synthetic data. The free instance can sleep, and its SQLite data can disappear on restart or redeploy. Allow time for the first request. Never include JWTs or secrets in public issues.
+
 How do you keep a rider's last slot from being promised twice? Tomato Live models a checkout, payment, restaurant, timed rider offers and customer tracking. It uses Java 21, Spring Boot Web, Bean Validation, Spring JDBC, SQLite R*Tree, JWT, SSE and JUnit 5. All application code and load tests are Java. See [design](ARCHITECTURE.md) and [five days of practice](FIVE_DAYS.md).
 
 ## IntelliJ quick start
@@ -85,12 +89,21 @@ The mock provider sends {"id":"unique-id","type":"payment.succeeded","data":{"or
 
 Run `docker build -t tomato-live-java .` and `docker run --rm -p 8080:8080 -v tomato-data:/data -e JWT_SECRET -e WEBHOOK_SECRET -e ENABLE_EVAL tomato-live-java` with the variables exported. Deploy one always-on container with a writable persistent disk mounted at /data, DB_PATH=/data/tomato.db, HTTPS, unbuffered SSE and health path /health. PORT defaults to 8080. Use a fresh private JWT_SECRET and set WEBHOOK_SECRET in the host secret settings to the evaluator value from the brief. Enable evaluation only for testing. Verify /docs and the public GitHub repository in an incognito window. Disable evaluation and rotate keys afterwards.
 
-Implemented core routes, async dispatch, the payment gate, tracking, local statistical support and ops labels, concurrency tests, simulation and a 120-pings-per-minute rider limit. Supports multiple simultaneous jobs within capacity. Route optimization and surge assignment remain open. The Docker build, hosted workflow and public deployment need verification.
+Implemented core routes, async dispatch, the payment gate, tracking, local statistical support and ops labels, concurrency tests, simulation and a 120-pings-per-minute rider limit. Supports multiple simultaneous jobs within capacity. Route optimization and surge assignment remain open. The Java API runs in Docker on Render. Public checks below cover a single synthetic delivery. Load tests run separately against an isolated local server.
+
+## Release checks • December 26, 2026
+
+- The hosted API accepted a mock signed payment, rejected its replay, and prevented restaurant acceptance before payment.
+- A second live test used one simulated rider and one customer. SSE reported READY with a 320-second estimate, PICKED_UP with 200 seconds, then 20 seconds after movement. The support endpoint returned the same 20-second estimate. DELIVERED cleared tracking and ETA.
+- The simulator now checks the database for one matching winning rider and payment per delivered order, no pending jobs and no open offers. A separate integration test checks that completing a delivery releases the rider's last slot.
+- For an always-on deployment, use a writable persistent volume at /data and one application instance. Hosted load capacity and restart durability have not been verified.
 
 ## AI usage log
 
-December 23, 2026 — OpenAI Codex helped port the earlier prototype to Java, implement the JDBC transactions and local classifier, generate tests and documentation, and run local checks. The runtime uses a small in-process classifier with fixed examples and authorized fact lookups. Record subsequent assistance, your own changes and verified results here.
+December 23, 2026 — OpenAI Codex helped port the earlier prototype to Java, implement the JDBC transactions and local classifier, generate tests and documentation, and run local checks. The runtime uses a small in-process classifier with fixed examples and authorized fact lookups.
 
-## Local validation
+December 23–26, 2026 — Codex assisted with payment validation tests, conditional offer acceptance, dispatch retries, offline tracking, support responses and delivery reconciliation. It also ran local simulations and tested synthetic requests on Render. The repository records the changes for review. No customer data is required.
+
+## Earlier local validation
 
 The Java 21 Maven package run with -Dorders=300 passed eight JUnit tests with no failures, errors or skips. The Java simulator completed 300 orders with 100 riders in 6.89 seconds using in-memory SQLite. A separate HTTP run against the packaged JAR with file-backed SQLite completed 300 simulated deliveries with 100 riders in 39.18 seconds. Observed peak batch size was two, with no duplicate assignments detected. The latter test used the earlier external simulator for compatibility. These workloads use different clients and databases. Neither measures production performance. The build environment used Java 21 source and target compiler settings because its runtime lacked release metadata.

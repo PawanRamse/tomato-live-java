@@ -437,7 +437,6 @@ class BackendTest {
       assertTrue(end.required("location").isNull());
       assertTrue(end.required("eta_seconds").isNull());
       assertFalse(frames.hasNext());
-    }
   }
 
   @Test
@@ -460,6 +459,41 @@ class BackendTest {
     var spec = json.readTree(client.send(req, HttpResponse.BodyHandlers.ofString()).body());
     assertTrue(spec.at("/components/schemas/Create/properties").has("restaurant_id"));
     assertTrue(spec.at("/components/schemas/Seed/properties").has("rider_capacity"));
+  }
+
+  // Reconcile HTTP responses with committed records on this isolated test database.
+  private void verifyCompletedBatch(int count) {
+    assertEquals(count, db.count("SELECT count(*) FROM orders"));
+    assertEquals(count, db.count("SELECT count(*) FROM offers WHERE state='won'"));
+    assertEquals(
+        count,
+        db.count(
+            """
+            SELECT count(DISTINCT o.id) FROM orders o
+            JOIN payments p ON p.order_id=o.id
+            JOIN offers f ON f.order_id=o.id AND f.rider_id=o.rider_id
+            WHERE o.status='DELIVERED' AND o.paid=1 AND f.state='won'
+            """),
+        "Each delivered order must have a payment and a matching winning rider");
+    assertEquals(0, db.count("SELECT count(*) FROM jobs"), "Dispatch jobs remain");
+    assertEquals(0, db.count("SELECT count(*) FROM offers WHERE state='open'"), "Open offers remain");
+  }
+
+  @Test
+  void deliveryReleasesLastSlotAndDrainsQueue() throws Exception {
+    // One rider in range, capacity one. The other rider is outside the radius.
+    send(other, "riders/" + id(other) + "/location", Map.of("lat", 18.1, "lng", 73), 200);
+    String first = ready("finish-first");
+    assertEquals(first, id(send(rider, offer(rider), Map.of(), 200)));
+    status(rider, first, "PICKED_UP", 200);
+    String second = ready("finish-second");
+    awaitCount(1, "SELECT count(*) FROM jobs WHERE order_id=? AND due>?", second, Store.now());
+    assertEquals(0, db.count("SELECT count(*) FROM offers WHERE order_id=?", second));
+    status(rider, first, "DELIVERED", 200);
+    assertEquals(second, id(send(rider, offer(rider), Map.of(), 200)));
+    status(rider, second, "PICKED_UP", 200);
+    status(rider, second, "DELIVERED", 200);
+    verifyCompletedBatch(2);
   }
 
   @Test
@@ -506,7 +540,7 @@ class BackendTest {
                       assertTrue(winners.add(id(win)), "Duplicate assignment");
                       batch.add(id(win));
                     }
-                    assertTrue(batch.size() <= 2);
+                    assertTrue(batch.size() <= r.required("capacity").asInt());
                     for (var oid : batch) status(r, oid, "PICKED_UP", 200);
                     if (!batch.isEmpty()) Thread.sleep(1000);
                     for (var oid : batch) {
@@ -544,10 +578,13 @@ class BackendTest {
       }
       for (var worker : workers) worker.get();
       assertEquals(count, delivered.size());
-      assertEquals(count, winners.size());
+      assertEquals(winners, delivered);
+      verifyCompletedBatch(count);
+      double seconds = (System.nanoTime() - start) / 1e9;
+      assertTrue(seconds <= 120, "Exceeded two minutes including final checks");
       System.out.printf(
-          "Delivered %d orders with 100 riders in %.2f seconds%n",
-          count, (System.nanoTime() - start) / 1e9);
+          "Verified %d deliveries, 100 riders, zero pending jobs or open offers in %.2f s%n",
+          count, seconds);
     }
   }
 }
