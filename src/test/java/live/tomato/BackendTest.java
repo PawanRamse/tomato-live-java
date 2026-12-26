@@ -396,7 +396,7 @@ class BackendTest {
     // Start 57 seconds into a silence. No sleep or fake event triggers the transition.
     db.update("UPDATE actors SET seen=? WHERE id=?", Store.now() - 57_000, id(rider));
     var response = client.send(request(customer, path + "/track").GET().build(),
-        HttpResponse.BodyHandlers.ofLines());
+            HttpResponse.BodyHandlers.ofLines());
     assertEquals(200, response.statusCode());
     try (var lines = response.body()) {
       assertEquals("no-store", response.headers().firstValue("Cache-Control").orElse(""));
@@ -437,6 +437,7 @@ class BackendTest {
       assertTrue(end.required("location").isNull());
       assertTrue(end.required("eta_seconds").isNull());
       assertFalse(frames.hasNext());
+    }
   }
 
   @Test
